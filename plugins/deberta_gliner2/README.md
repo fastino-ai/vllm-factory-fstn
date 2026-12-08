@@ -90,7 +90,11 @@ Response notes:
 - `entities` returns per-label lists.
 - single-label classification returns one label or `null` if filtered by `threshold`.
 - multi-label classification returns a list.
-- `relation_extraction` contains relation results.
+- `relation_extraction` maps each requested relation to its instances. Each instance has a
+  `head` and a `tail` span, with `confidence` and `start`/`end` when requested; without
+  either flag an instance is a `[head, tail]` text pair, as in the GLiNER2 library.
+- Span offsets always index the request text, even though the model sees a final period
+  appended to text that lacks one.
 - JSON structures return per-structure instance lists.
 
 ## Serve

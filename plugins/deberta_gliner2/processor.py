@@ -482,25 +482,14 @@ def infer_schemas_from_dict(schema: Dict) -> Dict:
         labels.append([1, []])
         types.append("entities")
 
-    relation_fields = []
+    relation_fields: OrderedDict[str, list[str]] = OrderedDict()
     for item in schema.get("relations", []):
-        for parent in item:
-            relation_fields.append(parent)
-    if relation_fields:
-        mode = (
-            "descriptions"
-            if any(relation_meta.get(field, "") for field in relation_fields)
-            else "none"
-        )
-        schemas.append(
-            _transform_schema(
-                "relations",
-                relation_fields,
-                R_TOKEN,
-                label_descriptions=relation_meta,
-                example_mode=mode,
-            )
-        )
+        for parent, fields in item.items():
+            relation_fields.setdefault(parent, list(fields))
+    for parent, fields in relation_fields.items():
+        rel_meta = relation_meta.get(parent, {})
+        description = rel_meta.get("description") if isinstance(rel_meta, dict) else rel_meta
+        schemas.append(_transform_schema(parent, fields, R_TOKEN, prompt=description or None))
         labels.append([1, []])
         types.append("relations")
 
@@ -660,6 +649,8 @@ def preprocess(
 
     Returns a dict with all data needed for vLLM embed call.
     """
+    caller_text = text or ""
+    caller_len = len(caller_text)
     if text and not text.endswith((".", "!", "?")):
         text = text + "."
     elif not text:
@@ -673,7 +664,7 @@ def preprocess(
     word_triples = split_words(text, lower=True)
     text_tokens = [w[0] for w in word_triples]
     start_mapping = [w[1] for w in word_triples]
-    end_mapping = [w[2] for w in word_triples]
+    end_mapping = [min(w[2], caller_len) for w in word_triples]
 
     text_tokens, start_mapping, end_mapping = _truncate_text_to_token_budget(
         tokenizer,
@@ -685,8 +676,7 @@ def preprocess(
         truncate_overflow_text,
         tokenization_cache,
     )
-    if end_mapping:
-        text = text[: end_mapping[-1]]
+    text = caller_text[: end_mapping[-1]] if end_mapping else caller_text
 
     fmt = format_input_with_mapping(
         tokenizer,
@@ -865,13 +855,18 @@ def format_results(
         elif result_type == "relations":
             relation_items = []
             for inst in value.get("instances", []):
-                filtered_instance = {
-                    field: _strip_nested_metadata(field_value, include_confidence, include_spans)
-                    for field, field_value in inst.items()
-                    if field_value is not None
-                }
-                if filtered_instance:
-                    relation_items.append(filtered_instance)
+                head, tail = inst.get("head"), inst.get("tail")
+                if not isinstance(head, dict) or not isinstance(tail, dict):
+                    continue
+                if include_confidence or include_spans:
+                    relation_items.append(
+                        {
+                            "head": _format_entity_record(head, include_confidence, include_spans),
+                            "tail": _format_entity_record(tail, include_confidence, include_spans),
+                        }
+                    )
+                else:
+                    relation_items.append((head.get("text"), tail.get("text")))
             relations[key] = relation_items
 
         elif result_type == "json_structures":

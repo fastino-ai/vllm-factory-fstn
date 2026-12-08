@@ -96,20 +96,31 @@ class GLiNER2Pooler(nn.Module):
 
         return {"span_rep": span_rep}
 
-    def predict_spans(self, token_embs: torch.Tensor, schema_embs: torch.Tensor):
+    def predict_spans(
+        self, token_embs: torch.Tensor, schema_embs: torch.Tensor, task_type: str = ""
+    ):
         """Predict spans for a structure/entity/relation schema.
+
+        An entity schema is always one instance. GLiNER2 never trains the
+        count head on entity schemas, so its prediction there is not used;
+        a large label set could otherwise tip it to zero and drop every
+        entity label.
 
         Args:
             token_embs: (text_len, D) text embeddings
             schema_embs: (num_fields+1, D) stacked schema embeddings ([P] + fields)
+            task_type: the schema's task type
 
         Returns:
             span_scores: sigmoid scores, shape (count, num_fields, text_len, max_width)
             pred_count: predicted count
         """
-        # Count prediction from [P] token (first schema embedding)
-        count_logits = self.count_pred(schema_embs[0].unsqueeze(0))
-        pred_count = int(count_logits.argmax(dim=1).item())
+        if task_type == "entities":
+            pred_count = 1
+        else:
+            # Count prediction from [P] token (first schema embedding)
+            count_logits = self.count_pred(schema_embs[0].unsqueeze(0))
+            pred_count = int(count_logits.argmax(dim=1).item())
 
         if pred_count <= 0 or token_embs.numel() == 0:
             return None, 0
@@ -258,7 +269,7 @@ class GLiNER2Pooler(nn.Module):
             if not schema_embs_list[si] or len(schema_tokens) < 4:
                 continue
 
-            schema_name = schema_tokens[2].split(" [DESCRIPTION] ")[0]
+            schema_name = self._schema_result_name(schema_tokens, task_type, schema_dict)
             embs = torch.stack(schema_embs_list[si])
 
             if task_type == "classifications":
@@ -269,7 +280,7 @@ class GLiNER2Pooler(nn.Module):
                     "labels": self._extract_field_names(schema_tokens),
                 }
             else:
-                span_scores, pred_count = self.predict_spans(text_embs, embs)
+                span_scores, pred_count = self.predict_spans(text_embs, embs, task_type)
                 if span_scores is None or pred_count <= 0:
                     field_names = self._extract_field_names(schema_tokens)
                     if schema_name == "entities":
@@ -310,6 +321,22 @@ class GLiNER2Pooler(nn.Module):
         if mode == "max":
             return stack.max(dim=0).values
         return pieces[0]
+
+    @staticmethod
+    def _schema_result_name(schema_tokens: List[str], task_type: str, schema_dict: dict) -> str:
+        """Name a schema's result from its prompt token.
+
+        A described relation's prompt is ``"<name>: <description>"``; its
+        result is keyed by the relation name alone.
+        """
+        name = schema_tokens[2].split(" [DESCRIPTION] ")[0]
+        if task_type == "relations":
+            relation_meta = schema_dict.get("_meta", {}).get("relations", {})
+            for relation, meta in relation_meta.items():
+                description = meta.get("description") if isinstance(meta, dict) else meta
+                if description and name == f"{relation}: {description}":
+                    return relation
+        return name
 
     @staticmethod
     def _extract_field_names(schema_tokens: List[str]) -> List[str]:
@@ -409,16 +436,16 @@ class GLiNER2Pooler(nn.Module):
 
     def _decode_relations(self, span_scores, count, field_names, text_len,
                           text_tokens, text, start_map, end_map, threshold, schema_name):
+        """Decode each predicted instance's head and tail as its best span."""
         instances = []
         for inst in range(count):
             scores = span_scores[inst, :, -text_len:]
             values = {}
             for fidx, fname in enumerate(field_names):
-                spans = self._find_spans(scores[fidx], threshold, text_len, text, start_map, end_map)
-                if spans:
-                    values[fname] = {"text": spans[0][0], "confidence": spans[0][1]}
-                else:
-                    values[fname] = None
+                spans = self._format_spans(
+                    self._find_spans(scores[fidx], threshold, text_len, text, start_map, end_map)
+                )
+                values[fname] = spans[0] if spans else None
             if all(v is not None for v in values.values()):
                 instances.append(values)
         return {"type": "relations", "instances": instances}
